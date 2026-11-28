@@ -351,13 +351,21 @@ redeem.post("/till/redeem", async (c) => {
   return c.json(await collect(r.provider, r.userId, { table: r.sub.table, subscriptionId: r.sub.id, itemKey: String(b.itemKey ?? "") }, "pin"), 201);
 });
 
-/** Whether the till PIN is set (never the PIN). The team may know; only the owner changes it. */
+/**
+ * The till PIN and when it was set. It's a staff code, so the team sees it to
+ * tell staff; only the owner changes it. `pin` is null for a PIN saved before
+ * the plain copy existed (or before 20261214120000_till_pin_visible.sql runs).
+ */
 redeem.get("/account/providers/:id/till-pin", async (c) => {
   const user = await requireAccount(c);
   const providerId = c.req.param("id");
   await assertRuns(user.id, providerId, user.roles);
-  const { data } = await db().from("provider_till_pins").select("updated_at").eq("provider_id", providerId).maybeSingle();
-  return c.json({ set: !!data, updatedAt: data?.updated_at ?? null });
+  const table = () => db().from("provider_till_pins");
+  const withPin = await table().select("updated_at,pin").eq("provider_id", providerId).maybeSingle();
+  // Before the migration adds `pin`, fall back to "set or not".
+  const res = withPin.error ? await table().select("updated_at").eq("provider_id", providerId).maybeSingle() : withPin;
+  const row = res.data as { updated_at?: string; pin?: string | null } | null;
+  return c.json({ set: !!row, updatedAt: row?.updated_at ?? null, pin: row?.pin ?? null });
 });
 
 /** Set or change the till PIN — owner or admin. */
@@ -377,10 +385,18 @@ redeem.put("/account/providers/:id/till-pin", async (c) => {
     throw badRequest("Pick a PIN that's harder to guess than 1111 or 1234.");
   }
   const salt = hex(crypto.getRandomValues(new Uint8Array(16)).buffer);
-  const { error } = await db().from("provider_till_pins").upsert({
+  const row = {
     provider_id: providerId, pin_hash: await hashPin(pin, salt), salt,
     failed_count: 0, locked_until: null, updated_by: UUID_RE.test(user.id) ? user.id : null, updated_at: new Date().toISOString(),
-  }, { onConflict: "provider_id" });
+  };
+  // The plain copy is for the workspace to show; the till still checks the hash.
+  let { error } = await db().from("provider_till_pins").upsert({ ...row, pin }, { onConflict: "provider_id" });
+  let shown = !error;
+  if (error && /'pin' column|column "?(provider_till_pins\.)?pin"? /i.test(error.message)) {
+    // Column not added yet (migration pending): save the hash alone.
+    ({ error } = await db().from("provider_till_pins").upsert(row, { onConflict: "provider_id" }));
+    shown = false;
+  }
   if (error) throw new HttpError(503, /provider_till_pins/.test(error.message) ? "The till PIN isn't switched on yet." : "Could not save the PIN.");
-  return c.json({ set: true });
+  return c.json({ set: true, pin: shown ? pin : null });
 });
