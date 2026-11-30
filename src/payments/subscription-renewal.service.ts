@@ -1,10 +1,11 @@
-import { BadRequestException, ForbiddenException, Injectable, Logger } from "@nestjs/common";
+import { BadRequestException, ForbiddenException, Injectable, Logger, Optional } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
 import { BlinkService } from "./blink.service";
 import { CryptoGatewayService } from "./crypto-gateway/crypto-gateway.service";
 import { renewalIdempotencyKey } from "./crypto-gateway/crypto-renewals";
 import { PayPalService } from "./paypal.service";
 import { PaymentSettlementService } from "./payment-settlement.service";
+import { RenewalNotifierService } from "../notifications/renewal-notifier.service";
 
 /** `plan` is a universal `provider_subscriptions` row — a provider with no
  *  legacy table of its own. It renews by the same three rules as the rest. */
@@ -88,6 +89,7 @@ export class SubscriptionRenewalService {
     private readonly config: ConfigService,
     private readonly crypto: CryptoGatewayService,
     private readonly settlement: PaymentSettlementService,
+    @Optional() private readonly renewalNotifier?: RenewalNotifierService,
   ) {}
 
   /**
@@ -276,6 +278,10 @@ export class SubscriptionRenewalService {
       if (input.userId) this.notifyUser(input, inserted[0]).catch((err) => {
         this.logger.warn(`[renewal-notify] user ${input.userId}: ${err.message}`);
       });
+      // Admin Telegram group + email, marked "🔄 Продлил". Awaited so a
+      // serverless function doesn't freeze mid-send; notifyRenewal never throws.
+      // The reconcile cron re-announces anything this misses.
+      await this.renewalNotifier?.notifyRenewal(inserted[0]);
       return { status: "created", row: inserted[0] };
     }
 
