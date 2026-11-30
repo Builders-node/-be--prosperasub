@@ -1,6 +1,6 @@
 import { Injectable } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
-import { AdminPaymentNotificationPayload, NotificationSendResult } from "./notification.types";
+import { AdminPaymentNotificationPayload, NotificationSendResult, isRenewalNotification } from "./notification.types";
 
 @Injectable()
 export class TelegramNotificationService {
@@ -42,6 +42,7 @@ export class TelegramNotificationService {
   }
 
   private buildMessage(input: AdminPaymentNotificationPayload) {
+    if (isRenewalNotification(input)) return this.buildRenewalMessage(input);
     const lines = [
       "<b>New payment received</b>",
       "",
@@ -60,6 +61,25 @@ export class TelegramNotificationService {
       lines.push("", `Admin link: ${this.escape(input.adminUrl)}`);
     }
 
+    return lines.join("\n");
+  }
+
+  /** A repeat payment: marked so the group can tell who paid again at a glance. */
+  private buildRenewalMessage(input: AdminPaymentNotificationPayload) {
+    const method = input.paymentMethod ? ` (${input.paymentMethod})` : "";
+    const lines = [
+      "🔄 <b>Продлил — subscription renewed</b>",
+      "",
+      `Client: ${this.escape(input.clientName || "Not provided")}`,
+      `Email: ${this.escape(input.clientEmail || "Not provided")}`,
+      `Service: ${this.escape(input.serviceName)}`,
+      `Plan: ${this.escape(input.planName || "Not provided")}`,
+      `Amount: ${this.escape(this.formatAmount(input))} ${this.escape(input.currency || "USD")}${this.escape(method)}`,
+      `${this.escape(input.duration || "Paid through: not provided")}`,
+      `Subscription ID: ${this.escape(input.bookingId || "Not provided")}`,
+      `Renewed at: ${this.escape(this.formatDate(input.paidAt))}`
+    ];
+    if (input.adminUrl) lines.push("", `Admin link: ${this.escape(input.adminUrl)}`);
     return lines.join("\n");
   }
 
