@@ -1,7 +1,8 @@
-import { Controller, Get, Post, UseGuards } from "@nestjs/common";
+import { Controller, Get, Optional, Post, UseGuards } from "@nestjs/common";
 import { ApiExcludeController } from "@nestjs/swagger";
 import { CronGuard } from "../common/cron.guard";
 import { AdminService } from "./admin.service";
+import { RenewalNotifierService } from "../notifications/renewal-notifier.service";
 
 /**
  * Endpoints triggered by Vercel Cron (and callable manually) to reconcile
@@ -11,7 +12,10 @@ import { AdminService } from "./admin.service";
 @UseGuards(CronGuard)
 @Controller("cron")
 export class CronController {
-  constructor(private readonly admin: AdminService) {}
+  constructor(
+    private readonly admin: AdminService,
+    @Optional() private readonly renewalNotifier?: RenewalNotifierService,
+  ) {}
 
   @Get("reconcile-payments")
   reconcileGet() {
@@ -73,7 +77,13 @@ export class CronController {
     return this.admin.pullAllBeachCourtsFromGoogle();
   }
 
-  private run() {
-    return this.admin.reconcilePendingPayments();
+  private async run() {
+    const result = await this.admin.reconcilePendingPayments();
+    // Renewals written by the edge function (PayPal / wallet auto-renew) are
+    // announced here: Telegram group + email, marked "🔄 Продлил".
+    const renewals = await this.renewalNotifier
+      ?.sweepRecentRenewals()
+      .catch((err: Error) => ({ checked: 0, notified: 0, skipped: err.message }));
+    return { ...result, renewals };
   }
 }

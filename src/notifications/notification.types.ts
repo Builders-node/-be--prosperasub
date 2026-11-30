@@ -15,7 +15,20 @@ export type AdminPaymentNotificationPayload = {
   selectedDateTime?: string | null;
   paymentStatus?: string | null;
   paidAt?: Date | string | null;
+  /** Not persisted: how the renewal was paid (paypal, lightning, wallet, …). */
+  paymentMethod?: string | null;
 };
+
+/**
+ * Renewals are stored under this provider key, keyed by the
+ * `subscription_renewals` row id, so each renewal is announced once and a
+ * resend from the admin still renders as a renewal.
+ */
+export const RENEWAL_NOTIFICATION_PROVIDER = "renewal";
+
+export function isRenewalNotification(input: Pick<AdminPaymentNotificationPayload, "provider">): boolean {
+  return input.provider === RENEWAL_NOTIFICATION_PROVIDER;
+}
 
 export type NotificationSendResult = {
   sent: boolean;
