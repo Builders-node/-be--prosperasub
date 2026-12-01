@@ -27,6 +27,7 @@ import { wallet } from "./routes/wallet.ts";
 import { redeem } from "./routes/redeem.ts";
 import { howItWorks } from "./routes/how-it-works.ts";
 import { discounts } from "./routes/discounts.ts";
+import { manualPayments } from "./routes/manual-payments.ts";
 
 /**
  * The Supabase home of what used to be the NestJS API (api.prosperasub.com).
@@ -77,6 +78,7 @@ app.route("/", providerGrowth);
 app.route("/", rentals);
 app.route("/", promotions);
 app.route("/", discounts);
+app.route("/", manualPayments);
 app.route("/", providerApplications);
 app.route("/", favorites);
 app.route("/", collections);
