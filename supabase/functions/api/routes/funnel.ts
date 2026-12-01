@@ -23,7 +23,7 @@ export const funnel = new Hono();
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const REF_RE = /^[0-9a-zA-Z_-]{1,64}$/;
 const SESSION_RE = /^[0-9a-zA-Z_-]{8,64}$/;
-const STAGES = ["provider_view", "plan_view", "checkout_start", "payment_chosen"] as const;
+const STAGES = ["provider_view", "plan_view", "checkout_start", "payment_chosen", "site_view", "whatsapp_click"] as const;
 type Stage = (typeof STAGES)[number];
 const isSuperAdmin = (roles: string[]) => roles.some((r) => r === "SUPER_ADMIN" || r === "super_admin");
 
@@ -127,5 +127,11 @@ funnel.get("/account/providers/:id/funnel", async (c) => {
     }))
     .sort((a, b) => b.views - a.views);
 
-  return c.json({ enabled: true, days, stages, plans: planRows });
+  // The business's own mini-site (Pro): visits and WhatsApp taps.
+  const site = {
+    views: sessions.get("site_view")!.size,
+    whatsappClicks: sessions.get("whatsapp_click")!.size,
+  };
+
+  return c.json({ enabled: true, days, stages, plans: planRows, site });
 });
