@@ -185,17 +185,69 @@ const page = <T>(rows: T[], limit: number, offset: number) => ({
   meta: { total: rows.length, limit, offset },
 });
 
+// ── Picking only what is needed ─────────────────────────────────────────────
+//   ?ids=a,b,c        these items only, in this order (product: uuid, address or number; business: uuid or slug)
+//   ?category=a,b     any of these categories   ?business=a,b   any of these businesses
+//   ?tag=a,b          products with any of these tags
+//   ?fields=name,price,url   only these fields (id is always there)
+const MAX_LIST = 100;
+
+/** A comma list from the query; `?x=a,b` and `?x=a&x=b` both work. Lower-cased, de-duplicated. */
+function list(c: { req: { queries: (k: string) => string[] | undefined } }, key: string): string[] {
+  const raw = (c.req.queries(key) ?? []).flatMap((v) => v.split(",")).map((v) => v.trim().toLowerCase()).filter(Boolean);
+  const out = [...new Set(raw)];
+  if (out.length > MAX_LIST) throw badRequest(`${key}: at most ${MAX_LIST} values.`);
+  return out;
+}
+
+const PRODUCT_FIELDS = ["id", "number", "name", "description", "price", "fromPrice", "period", "features", "tags", "images", "category", "business", "variants", "url"] as const;
+const BUSINESS_FIELDS = ["id", "name", "slug", "description", "category", "location", "logoUrl", "bannerUrl", "images", "url", "productCount", "products"] as const;
+
+/** The fields asked for (id always included), or null for all. Unknown names are a 400 that lists the valid ones. */
+function fieldsOf(c: Parameters<typeof list>[0], allowed: readonly string[]): string[] | null {
+  const asked = (c.req.queries("fields") ?? []).flatMap((v) => v.split(",")).map((v) => v.trim()).filter(Boolean);
+  if (!asked.length) return null;
+  const byLower = new Map(allowed.map((f) => [f.toLowerCase(), f]));
+  const bad = asked.filter((f) => !byLower.has(f.toLowerCase()));
+  if (bad.length) throw badRequest(`Unknown field(s): ${bad.join(", ")}. Available: ${allowed.join(", ")}.`);
+  return ["id", ...asked.map((f) => byLower.get(f.toLowerCase())!).filter((f) => f !== "id")];
+}
+
+function pick(row: Record<string, unknown>, fields: string[] | null): Record<string, unknown> {
+  const clean = strip(row);
+  if (!fields) return clean;
+  const out: Record<string, unknown> = {};
+  for (const f of fields) if (f in clean) out[f] = clean[f];
+  return out;
+}
+
+type Product = ReturnType<typeof shapeProducts>[number];
+
+/** Does a product answer to this reference: its uuid, a variant's uuid, its address in words, or its number? */
+function productMatches(r: Product, ref: string): boolean {
+  if (UUID_RE.test(ref)) return r.id === ref || r.variants.some((v) => v.id === ref);
+  const no = WORDS_RE.exec(ref)?.[1];
+  return !!no && String(r.number) === no;
+}
+
 publicCatalog.get("/public/v1", (c) => {
   c.header("Cache-Control", CACHE);
   return c.json({
     name: "EverySub public catalog API",
     version: "v1",
     endpoints: {
-      products: "/public/v1/products?category=&business=&q=&limit=50&offset=0",
-      product: "/public/v1/products/{id or address, e.g. beach-club-membership-1042}",
-      businesses: "/public/v1/businesses?category=&q=&limit=50&offset=0",
-      business: "/public/v1/businesses/{id or slug}",
+      products: "/public/v1/products?ids=&category=&business=&tag=&q=&fields=&limit=50&offset=0",
+      product: "/public/v1/products/{id or address, e.g. beach-club-membership-1042}?fields=",
+      businesses: "/public/v1/businesses?ids=&category=&q=&fields=&limit=50&offset=0",
+      business: "/public/v1/businesses/{id or slug}?fields=",
       categories: "/public/v1/categories",
+    },
+    selecting: {
+      ids: "comma list: only these items, in this order",
+      category: "comma list of category keys",
+      business: "comma list of business ids or slugs",
+      tag: "comma list: products with any of these tags",
+      fields: { products: PRODUCT_FIELDS, businesses: BUSINESS_FIELDS },
     },
     notes: "Read-only, no key needed. Prices are in the plan's currency; amount is in units, cents in cents. Responses are cached for 5 minutes.",
   });
@@ -203,58 +255,82 @@ publicCatalog.get("/public/v1", (c) => {
 
 publicCatalog.get("/public/v1/products", async (c) => {
   const { limit, offset } = paging(c);
-  const category = c.req.query("category")?.trim();
-  const business = c.req.query("business")?.trim();
+  const ids = list(c, "ids");
+  const categories = list(c, "category");
+  const businesses = list(c, "business");
+  const tags = list(c, "tag");
+  const fields = fieldsOf(c, PRODUCT_FIELDS);
   const q = needle(c.req.query("q"));
-  const site = siteUrl();
   const catalog = await loadCatalog();
-  let rows = shapeProducts(catalog, site);
-  if (category) rows = rows.filter((r) => r.category?.key === category);
-  if (business) rows = rows.filter((r) => r.business.id === business || r._providerSlug === business);
+  let rows = shapeProducts(catalog, siteUrl());
+  if (ids.length) {
+    // In the order asked; a reference that matches nothing is simply absent.
+    const picked: Product[] = [];
+    for (const ref of ids) {
+      const hit = rows.find((r) => productMatches(r, ref));
+      if (hit && !picked.includes(hit)) picked.push(hit);
+    }
+    rows = picked;
+  }
+  if (categories.length) rows = rows.filter((r) => !!r.category && categories.includes(r.category.key.toLowerCase()));
+  if (businesses.length) rows = rows.filter((r) => businesses.includes(r.business.id) || (!!r._providerSlug && businesses.includes(r._providerSlug)));
+  if (tags.length) rows = rows.filter((r) => r.tags.some((t) => tags.includes(t.toLowerCase())));
   if (q) rows = rows.filter((r) => r._search.includes(q));
   c.header("Cache-Control", CACHE);
   const out = page(rows, limit, offset);
-  return c.json({ ...out, data: out.data.map(strip) });
+  return c.json({ ...out, data: out.data.map((r) => pick(r, fields)) });
 });
 
 publicCatalog.get("/public/v1/products/:ref", async (c) => {
   const ref = c.req.param("ref").trim().toLowerCase();
-  const no = UUID_RE.test(ref) ? null : WORDS_RE.exec(ref)?.[1];
-  if (!UUID_RE.test(ref) && !no) throw notFound("Product not found.");
+  const fields = fieldsOf(c, PRODUCT_FIELDS);
   const rows = shapeProducts(await loadCatalog(), siteUrl());
-  const hit = rows.find((r) => (UUID_RE.test(ref) ? r.id === ref : String(r.number) === no))
-    // A variant's id opens its plan.
-    ?? (UUID_RE.test(ref) ? rows.find((r) => r.variants.some((v) => v.id === ref)) : undefined);
+  // Its own id or address first; a variant's id opens its plan.
+  const hit = rows.find((r) => r.id === ref) ?? rows.find((r) => productMatches(r, ref));
   if (!hit) throw notFound("Product not found.");
   c.header("Cache-Control", CACHE);
-  return c.json({ data: strip(hit) });
+  return c.json({ data: pick(hit, fields) });
 });
 
 publicCatalog.get("/public/v1/businesses", async (c) => {
   const { limit, offset } = paging(c);
-  const category = c.req.query("category")?.trim();
+  const ids = list(c, "ids");
+  const categories = list(c, "category");
+  const fields = fieldsOf(c, BUSINESS_FIELDS);
   const q = needle(c.req.query("q"));
   const site = siteUrl();
   const catalog = await loadCatalog();
   const counts = new Map<string, number>();
   for (const p of catalog.plans) if (!p.parent_plan_id) counts.set(p.provider_id, (counts.get(p.provider_id) ?? 0) + 1);
-  let rows = catalog.providers
-    .map((p) => ({ ...shapeBusiness(p, catalog, site), productCount: counts.get(p.id) ?? 0 }));
-  if (category) rows = rows.filter((r) => r.category?.key === category);
-  if (q) rows = rows.filter((r) => `${r.name} ${r.description ?? ""} ${r.location ?? ""}`.toLowerCase().includes(q));
+  let providers = catalog.providers;
+  if (ids.length) {
+    providers = ids.map((ref) => catalog.providers.find((p) => p.id === ref || p.slug?.toLowerCase() === ref))
+      .filter((p, i, all): p is Provider => !!p && all.indexOf(p) === i);
+  }
+  let rows: Record<string, unknown>[] = providers
+    .map((p) => ({ ...shapeBusiness(p, catalog, site), productCount: counts.get(p.id) ?? 0 }))
+    .filter((r) => !categories.length || (!!r.category && categories.includes(r.category.key.toLowerCase())))
+    .filter((r) => !q || `${r.name} ${r.description ?? ""} ${r.location ?? ""}`.toLowerCase().includes(q));
+  // Products inside a list only when asked for by name — they make the answer much bigger.
+  if (fields?.includes("products")) {
+    const all = shapeProducts(catalog, site);
+    rows = rows.map((r) => ({ ...r, products: all.filter((x) => x.business.id === r.id).map(strip) }));
+  }
   c.header("Cache-Control", CACHE);
-  return c.json(page(rows, limit, offset));
+  const out = page(rows, limit, offset);
+  return c.json({ ...out, data: out.data.map((r) => pick(r, fields)) });
 });
 
 publicCatalog.get("/public/v1/businesses/:ref", async (c) => {
-  const ref = c.req.param("ref").trim();
+  const ref = c.req.param("ref").trim().toLowerCase();
+  const fields = fieldsOf(c, BUSINESS_FIELDS);
   const site = siteUrl();
   const catalog = await loadCatalog();
-  const provider = catalog.providers.find((p) => p.id === ref || (p.slug && p.slug === ref.toLowerCase()));
+  const provider = catalog.providers.find((p) => p.id === ref || p.slug?.toLowerCase() === ref);
   if (!provider) throw notFound("Business not found.");
   const products = shapeProducts(catalog, site).filter((r) => r.business.id === provider.id).map(strip);
   c.header("Cache-Control", CACHE);
-  return c.json({ data: { ...shapeBusiness(provider, catalog, site), products } });
+  return c.json({ data: pick({ ...shapeBusiness(provider, catalog, site), productCount: products.length, products }, fields) });
 });
 
 publicCatalog.get("/public/v1/categories", async (c) => {

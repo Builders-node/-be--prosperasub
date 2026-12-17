@@ -11,14 +11,37 @@ Base URL
 | Request | What comes back |
 |---|---|
 | `GET /` | the list of endpoints |
-| `GET /products?category=&business=&q=&limit=50&offset=0` | products (plans), variants nested |
+| `GET /products?ids=&category=&business=&tag=&q=&fields=&limit=50&offset=0` | products (plans), variants nested |
 | `GET /products/{id or address}` | one product; address = the words in its link, e.g. `beach-club-membership-1048` |
-| `GET /businesses?category=&q=&limit=50&offset=0` | businesses, with `productCount` |
+| `GET /businesses?ids=&category=&q=&fields=&limit=50&offset=0` | businesses, with `productCount` |
 | `GET /businesses/{id or slug}` | one business with its products |
 | `GET /categories` | categories that have at least one product |
 
-`business` takes a business id or slug; `q` searches name, description, business
-name and tags; `limit` is 1–100.
+`q` searches name, description, business name and tags; `limit` is 1–100.
+
+## Picking only what you need
+
+| Parameter | Works on | What it does |
+|---|---|---|
+| `ids=a,b,c` | products, businesses | only these items, in this order. Products: uuid, address (`meal-plan-1060`) or number (`1060`); a variant's uuid gives its plan. Businesses: uuid or slug. Unknown ones are skipped. |
+| `category=a,b` | products, businesses | any of these category keys |
+| `business=a,b` | products | any of these businesses (uuid or slug) |
+| `tag=a,b` | products | products with any of these tags |
+| `fields=name,price,url` | every product/business answer | only these fields; `id` always comes too. An unknown field is a 400 that lists the valid ones. |
+
+Every list parameter also works repeated (`?category=a&category=b`); at most 100 values.
+
+Product fields: `id, number, name, description, price, fromPrice, period, features, tags, images, category, business, variants, url`.
+Business fields: `id, name, slug, description, category, location, logoUrl, bannerUrl, images, url, productCount, products`
+(`products` comes in a list only when named in `fields`).
+
+Examples:
+
+```
+/public/v1/products?ids=meal-plan-1060,beach-club-membership-1048&fields=name,fromPrice,url
+/public/v1/products?category=diving&tag=beginner&fields=name,price,images
+/public/v1/businesses?ids=scuba-shop,elias-cuisine&fields=name,logoUrl,products
+```
 
 Lists answer `{ data: [...], meta: { total, limit, offset } }`; single items `{ data }`;
 errors `{ statusCode, message }`.
