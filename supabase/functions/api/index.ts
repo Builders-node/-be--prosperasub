@@ -30,6 +30,7 @@ import { discounts } from "./routes/discounts.ts";
 import { manualPayments } from "./routes/manual-payments.ts";
 import { lifecycle } from "./routes/lifecycle.ts";
 import { push } from "./routes/push.ts";
+import { publicCatalog } from "./routes/public-catalog.ts";
 
 /**
  * The Supabase home of what used to be the NestJS API (api.prosperasub.com).
@@ -42,12 +43,16 @@ import { push } from "./routes/push.ts";
  */
 const app = new Hono().basePath("/api");
 
-app.use("*", cors({
+const siteCors = cors({
   origin: (origin) => (isAllowedOrigin(origin) ? origin : null),
   credentials: true,
   allowHeaders: ["Content-Type", "Authorization", "Idempotency-Key"],
   allowMethods: ["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"],
-}));
+});
+// The public catalog (routes/public-catalog.ts) is read by any site: every
+// origin, GET only, never cookies.
+const openCors = cors({ origin: "*", allowMethods: ["GET", "OPTIONS"], maxAge: 86400 });
+app.use("*", (c, next) => (c.req.path.startsWith("/api/public/") ? openCors(c, next) : siteCors(c, next)));
 
 app.onError((err, c) => {
   if (err instanceof HttpError) {
@@ -93,6 +98,7 @@ app.route("/", funnel);
 app.route("/", wallet);
 app.route("/", redeem);
 app.route("/", howItWorks);
+app.route("/", publicCatalog);
 
 // Supabase prefixes every path with the function's name. The same code runs as
 // `api` (production) and `api-dev` (the dev branch), so the first segment is
