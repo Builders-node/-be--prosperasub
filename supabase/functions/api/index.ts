@@ -31,6 +31,7 @@ import { manualPayments } from "./routes/manual-payments.ts";
 import { lifecycle } from "./routes/lifecycle.ts";
 import { push } from "./routes/push.ts";
 import { publicCatalog } from "./routes/public-catalog.ts";
+import { showcases } from "./routes/showcases.ts";
 
 /**
  * The Supabase home of what used to be the NestJS API (api.prosperasub.com).
@@ -99,6 +100,7 @@ app.route("/", wallet);
 app.route("/", redeem);
 app.route("/", howItWorks);
 app.route("/", publicCatalog);
+app.route("/", showcases);
 
 // Supabase prefixes every path with the function's name. The same code runs as
 // `api` (production) and `api-dev` (the dev branch), so the first segment is
