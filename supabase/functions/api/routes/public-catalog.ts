@@ -2,11 +2,15 @@ import { Hono } from "hono";
 import { db, fetchAll } from "../lib/db.ts";
 import { badRequest, HttpError, notFound } from "../lib/http.ts";
 import { calcRentalPrice, rentalDaysBetween } from "./rentals.ts";
+import { apiAccess } from "../lib/apiAccess.ts";
+import { openApiSpec } from "./openapi.ts";
 
 /**
  * The public catalog API: what EverySub sells, for other sites, apps and
- * partners. Read-only, no key, open CORS (index.ts gives /public/* its own
- * `Access-Control-Allow-Origin: *`, without cookies).
+ * partners. Read-only, open CORS (index.ts gives /public/* its own
+ * `Access-Control-Allow-Origin: *`, without cookies). A key is optional: without
+ * one, 60 requests a minute per IP; with one (X-Api-Key), the partner's own
+ * limit (lib/apiAccess.ts). Selling goes through routes/partner-api.ts.
  *
  *   GET /public/v1                     → what is here, in one JSON page
  *   GET /public/v1/products            ?category=&business=&q=&limit=&offset=
@@ -22,6 +26,7 @@ import { calcRentalPrice, rentalDaysBetween } from "./rentals.ts";
  * owners, customers.
  */
 export const publicCatalog = new Hono();
+publicCatalog.use("/public/*", apiAccess(false));
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const WORDS_RE = /^(?:[a-z0-9]+(?:-[a-z0-9]+)*-)?(\d{1,12})$/;
@@ -34,7 +39,7 @@ const PROVIDER_COLS = "id,name,slug,description,category_key,archetype_key,locat
 const PLAN_COLS = "id,provider_id,parent_plan_id,name,description,price_cents,currency,period,features,tags,gallery_urls,option_keys,sort_order,slug,public_no";
 
 /** Production answers with everysub.net links; the api-dev function with dev.everysub.net. */
-function siteUrl(): string {
+export function siteUrl(): string {
   const fromEnv = Deno.env.get("PUBLIC_SITE_URL");
   if (fromEnv) return fromEnv.replace(/\/+$/, "");
   const fn = (globalThis as { __fnName?: string }).__fnName;
@@ -44,7 +49,7 @@ function siteUrl(): string {
 const strings = (v: unknown): string[] =>
   Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && x.trim() !== "") : [];
 
-const money = (cents: number | null | undefined, currency: string | null | undefined) =>
+export const money = (cents: number | null | undefined, currency: string | null | undefined) =>
   cents === null || cents === undefined ? null : { amount: Math.round(Number(cents)) / 100, cents: Number(cents), currency: currency || "USD" };
 
 function paging(c: { req: { query: (k: string) => string | undefined } }) {
@@ -81,7 +86,7 @@ async function must<T>(p: PromiseLike<{ data: T | null; error: { message: string
 }
 
 /** Everything that is live, in the order the site shows it. Small enough (hundreds of rows) to read whole. */
-async function loadCatalog() {
+export async function loadCatalog() {
   const [providers, categories] = await Promise.all([
     must<Provider[]>(db().from("providers").select(PROVIDER_COLS).eq("status", "active")
       .order("sort_order", { ascending: true }).order("name", { ascending: true })),
@@ -127,7 +132,7 @@ function addressOf(plan: Plan): string {
 }
 
 /** Top-level plans (an offer or a standalone plan) with their variants inside. */
-function shapeProducts(catalog: Catalog, site: string) {
+export function shapeProducts(catalog: Catalog, site: string) {
   const providers = new Map(catalog.providers.map((p) => [p.id, p]));
   const children = new Map<string, Plan[]>();
   for (const plan of catalog.plans) {
@@ -175,7 +180,7 @@ function shapeProducts(catalog: Catalog, site: string) {
     });
 }
 
-const strip = <T extends Record<string, unknown>>(row: T) => {
+export const strip = <T extends Record<string, unknown>>(row: T) => {
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(row)) if (!k.startsWith("_")) out[k] = v;
   return out;
@@ -225,7 +230,7 @@ function pick(row: Record<string, unknown>, fields: string[] | null): Record<str
 type Product = ReturnType<typeof shapeProducts>[number];
 
 /** Does a product answer to this reference: its uuid, a variant's uuid, its address in words, or its number? */
-function productMatches(r: Product, ref: string): boolean {
+export function productMatches(r: Product, ref: string): boolean {
   if (UUID_RE.test(ref)) return r.id === ref || r.variants.some((v) => v.id === ref);
   const no = WORDS_RE.exec(ref)?.[1];
   return !!no && String(r.number) === no;
@@ -244,7 +249,11 @@ publicCatalog.get("/public/v1", (c) => {
       categories: "/public/v1/categories",
       vehicles: "/public/v1/vehicles?ids=&business=&category=&seats=&q=&days=&from=&to=&include_unavailable=&fields=&limit=50&offset=0",
       vehicle: "/public/v1/vehicles/{id or address, e.g. jeep-wrangler-4x4-1007}?days=&from=&to=&fields=",
+      vehicleAvailability: "/public/v1/vehicles/{id or address}/availability?from=&to=",
+      openapi: "/public/v1/openapi.json",
+      partner: "/partner/v1 (API key required): me, checkout-links, sales, report, webhook",
     },
+    docs: `${siteUrl()}/developers`,
     selecting: {
       ids: "comma list: only these items, in this order",
       category: "comma list of category keys",
@@ -252,7 +261,7 @@ publicCatalog.get("/public/v1", (c) => {
       tag: "comma list: products with any of these tags",
       fields: { products: PRODUCT_FIELDS, businesses: BUSINESS_FIELDS, vehicles: VEHICLE_FIELDS },
     },
-    notes: "Read-only, no key needed. Prices are in the plan's currency; amount is in units, cents in cents. Responses are cached for 5 minutes.",
+    notes: "Read-only. A key is optional here (X-Api-Key): without one, 60 requests a minute per IP. Prices are in the plan's currency; amount is in units, cents in cents. Responses are cached for 5 minutes.",
   });
 });
 
@@ -378,7 +387,7 @@ interface Vehicle {
 }
 
 /** The cars on show, and the transport unit's own types (Cars, Motorbikes, Boats — `rental_categories`). */
-async function loadVehicles(catalog: Catalog): Promise<{ vehicles: Vehicle[]; types: Map<string, string> }> {
+export async function loadVehicles(catalog: Catalog): Promise<{ vehicles: Vehicle[]; types: Map<string, string> }> {
   const [rows, types] = await Promise.all([
     must<Vehicle[]>(db().from("rental_vehicles").select(VEHICLE_COLS).eq("status", "public")
       .order("sort_order", { ascending: true }).order("name", { ascending: true })),
@@ -392,7 +401,7 @@ async function loadVehicles(catalog: Catalog): Promise<{ vehicles: Vehicle[]; ty
   };
 }
 
-function shapeVehicles(loaded: { vehicles: Vehicle[]; types: Map<string, string> }, catalog: Catalog, site: string, days: number | null = null, busy: Set<string> | null = null) {
+export function shapeVehicles(loaded: { vehicles: Vehicle[]; types: Map<string, string> }, catalog: Catalog, site: string, days: number | null = null, busy: Set<string> | null = null) {
   const { vehicles, types } = loaded;
   const providers = new Map(catalog.providers.map((p) => [p.id, p]));
   return vehicles.map((v) => {
@@ -480,7 +489,7 @@ function stillHolds(b: { status: string | null; payment_status: string | null; p
 }
 
 /** The ids of cars booked or blocked (service, repair) on any day of the range, both ends included. */
-async function busyVehicles(ids: string[], range: { from: string; to: string }): Promise<Set<string>> {
+export async function busyVehicles(ids: string[], range: { from: string; to: string }): Promise<Set<string>> {
   const busy = new Set<string>();
   if (!ids.length) return busy;
   const [bookings, blocks] = await Promise.all([
@@ -516,7 +525,7 @@ function quoteFor(v: Vehicle, days: number) {
   };
 }
 
-function vehicleMatches(r: { id: string; number: number | null }, ref: string): boolean {
+export function vehicleMatches(r: { id: string; number: number | null }, ref: string): boolean {
   if (UUID_RE.test(ref)) return r.id === ref;
   const no = WORDS_RE.exec(ref)?.[1];
   return !!no && String(r.number) === no;
@@ -572,4 +581,68 @@ publicCatalog.get("/public/v1/vehicles/:ref", async (c) => {
   if (!hit) throw notFound("Vehicle not found.");
   c.header("Cache-Control", CACHE);
   return c.json({ data: pick(hit, fields) });
+});
+
+// ── A car's calendar ────────────────────────────────────────────────────────
+//   GET /public/v1/vehicles/:ref/availability?from=YYYY-MM-DD&to=YYYY-MM-DD
+// The taken days only, as ranges (both ends included) — never who booked or
+// why. Default: today and the next 89 days; at most 366 days at a time.
+
+const MAX_CALENDAR_DAYS = 366;
+
+const todayHN = () => new Intl.DateTimeFormat("en-CA", { timeZone: "America/Tegucigalpa", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
+const addDays = (iso: string, n: number) => new Date(Date.parse(`${iso}T00:00:00Z`) + n * 86_400_000).toISOString().slice(0, 10);
+
+/** Ranges that touch or overlap become one; clipped to the window asked for. */
+export function mergeRanges(ranges: { from: string; to: string }[], window: { from: string; to: string }) {
+  const clipped = ranges
+    .map((r) => ({ from: r.from < window.from ? window.from : r.from, to: r.to > window.to ? window.to : r.to }))
+    .filter((r) => r.from <= r.to)
+    .sort((a, b) => (a.from < b.from ? -1 : a.from > b.from ? 1 : 0));
+  const out: { from: string; to: string }[] = [];
+  for (const r of clipped) {
+    const last = out[out.length - 1];
+    if (last && r.from <= addDays(last.to, 1)) { if (r.to > last.to) last.to = r.to; } else out.push({ ...r });
+  }
+  return out;
+}
+
+publicCatalog.get("/public/v1/vehicles/:ref/availability", async (c) => {
+  const ref = c.req.param("ref").trim().toLowerCase();
+  const from = c.req.query("from")?.trim() || todayHN();
+  const to = c.req.query("to")?.trim() || addDays(from, 89);
+  if (!ISO_DATE.test(from) || !ISO_DATE.test(to) || Number.isNaN(Date.parse(from)) || Number.isNaN(Date.parse(to))) {
+    throw badRequest("from and to must be dates as YYYY-MM-DD.");
+  }
+  if (to < from) throw badRequest("to must be on or after from.");
+  if (rentalDaysBetween(from, to) > MAX_CALENDAR_DAYS) throw badRequest(`At most ${MAX_CALENDAR_DAYS} days at a time.`);
+  const catalog = await loadCatalog();
+  const loaded = await loadVehicles(catalog);
+  const car = loaded.vehicles.find((v) => vehicleMatches({ id: v.id, number: v.public_no }, ref));
+  if (!car) throw notFound("Vehicle not found.");
+  const [bookings, blocks] = await Promise.all([
+    db().from("rental_bookings").select("start_date,end_date,status,payment_status,payment_reference,created_at")
+      .eq("vehicle_id", car.id).neq("status", "cancelled").is("deleted_at", null)
+      .lte("start_date", to).gte("end_date", from),
+    db().from("rental_blocks").select("start_date,end_date").eq("vehicle_id", car.id).lte("start_date", to).gte("end_date", from),
+  ]);
+  if (bookings.error) {
+    console.error("[public-catalog] calendar", bookings.error.message);
+    throw new HttpError(503, "Availability is unavailable right now.");
+  }
+  const now = Date.now();
+  const taken = [
+    ...(bookings.data ?? []).filter((b) => stillHolds(b, now)),
+    ...(blocks.data ?? []),
+  ].map((r) => ({ from: String(r.start_date), to: String(r.end_date) }));
+  const busy = mergeRanges(taken, { from, to });
+  // Short: a booking made a minute ago must show up soon.
+  c.header("Cache-Control", "public, max-age=60");
+  return c.json({ data: { id: car.id, number: car.public_no, from, to, busy, free: busy.length === 0 } });
+});
+
+publicCatalog.get("/public/v1/openapi.json", (c) => {
+  c.header("Cache-Control", CACHE);
+  const fn = (globalThis as { __fnName?: string }).__fnName || "api";
+  return c.json(openApiSpec(`https://igbytraidldkhhamsfdo.supabase.co/functions/v1/${fn}`, siteUrl()));
 });
