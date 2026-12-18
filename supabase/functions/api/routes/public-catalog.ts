@@ -242,7 +242,7 @@ publicCatalog.get("/public/v1", (c) => {
       businesses: "/public/v1/businesses?ids=&category=&q=&fields=&limit=50&offset=0",
       business: "/public/v1/businesses/{id or slug}?fields=",
       categories: "/public/v1/categories",
-      vehicles: "/public/v1/vehicles?ids=&business=&category=&seats=&q=&days=&from=&to=&fields=&limit=50&offset=0",
+      vehicles: "/public/v1/vehicles?ids=&business=&category=&seats=&q=&days=&from=&to=&include_unavailable=&fields=&limit=50&offset=0",
       vehicle: "/public/v1/vehicles/{id or address, e.g. jeep-wrangler-4x4-1007}?days=&from=&to=&fields=",
     },
     selecting: {
@@ -367,7 +367,7 @@ publicCatalog.get("/public/v1/categories", async (c) => {
 // from no business at all — platform-owned cars). Prices are per day/week/month.
 
 const VEHICLE_COLS = "id,provider_id,name,brand,model,year,seats,transmission,fuel_type,air_conditioning,luggage_capacity,description,daily_price_cents,weekly_price_cents,monthly_price_cents,image_url,gallery_urls,category_key,sort_order,slug,public_no";
-const VEHICLE_FIELDS = ["id", "number", "name", "brand", "model", "year", "seats", "transmission", "fuel", "airConditioning", "luggage", "description", "price", "quote", "images", "category", "business", "url"] as const;
+const VEHICLE_FIELDS = ["id", "number", "name", "brand", "model", "year", "seats", "transmission", "fuel", "airConditioning", "luggage", "description", "price", "quote", "available", "images", "category", "business", "url"] as const;
 
 interface Vehicle {
   id: string; provider_id: string | null; name: string; brand: string | null; model: string | null; year: number | null;
@@ -392,7 +392,7 @@ async function loadVehicles(catalog: Catalog): Promise<{ vehicles: Vehicle[]; ty
   };
 }
 
-function shapeVehicles(loaded: { vehicles: Vehicle[]; types: Map<string, string> }, catalog: Catalog, site: string, days: number | null = null) {
+function shapeVehicles(loaded: { vehicles: Vehicle[]; types: Map<string, string> }, catalog: Catalog, site: string, days: number | null = null, busy: Set<string> | null = null) {
   const { vehicles, types } = loaded;
   const providers = new Map(catalog.providers.map((p) => [p.id, p]));
   return vehicles.map((v) => {
@@ -421,6 +421,8 @@ function shapeVehicles(loaded: { vehicles: Vehicle[]; types: Map<string, string>
       // The price for the days asked (?days= or ?from=&to=), by the same rule
       // checkout charges (routes/rentals.ts calcRentalPrice). null when no days were given.
       quote: days ? quoteFor(v, days) : null,
+      // Free on the dates asked (?from=&to=)? null when no dates were given.
+      available: busy ? !busy.has(v.id) : null,
       images,
       category: v.category_key ? { key: v.category_key, label: types.get(v.category_key) ?? v.category_key } : null,
       business: provider ? { id: provider.id, name: provider.name, slug: provider.slug, url: `${site}/businesses/${provider.slug || provider.id}` } : null,
@@ -457,6 +459,49 @@ function daysOf(c: { req: { query: (k: string) => string | undefined } }): numbe
   return n;
 }
 
+/** ?from=&to= as a range, or null (days alone have no dates to check). Validation is daysOf's. */
+function rangeOf(c: { req: { query: (k: string) => string | undefined } }): { from: string; to: string } | null {
+  const from = c.req.query("from")?.trim();
+  const to = c.req.query("to")?.trim();
+  return from && to ? { from, to } : null;
+}
+
+// Same hold rule as the site's date picker (frontend features/vehicles/lib/availability.ts):
+// paid or confirmed bookings hold for good; an unpaid checkout holds 24 h once it
+// has a payment reference, 20 min without one; cancelled and deleted ones never.
+const HELD_STATUSES = new Set(["paid", "confirmed", "active", "completed"]);
+function stillHolds(b: { status: string | null; payment_status: string | null; payment_reference: string | null; created_at: string | null }, now: number) {
+  if (b.payment_status === "paid") return true;
+  if (b.status && HELD_STATUSES.has(b.status)) return true;
+  const created = b.created_at ? Date.parse(b.created_at) : NaN;
+  if (Number.isNaN(created)) return true;
+  const age = now - created;
+  return b.payment_reference ? age < 24 * 3_600_000 : age < 20 * 60_000;
+}
+
+/** The ids of cars booked or blocked (service, repair) on any day of the range, both ends included. */
+async function busyVehicles(ids: string[], range: { from: string; to: string }): Promise<Set<string>> {
+  const busy = new Set<string>();
+  if (!ids.length) return busy;
+  const [bookings, blocks] = await Promise.all([
+    db().from("rental_bookings").select("vehicle_id,status,payment_status,payment_reference,created_at")
+      .in("vehicle_id", ids).neq("status", "cancelled").is("deleted_at", null)
+      .lte("start_date", range.to).gte("end_date", range.from),
+    db().from("rental_blocks").select("vehicle_id")
+      .in("vehicle_id", ids).lte("start_date", range.to).gte("end_date", range.from),
+  ]);
+  // Without the bookings we cannot promise a car is free: fail rather than offer a taken one.
+  if (bookings.error) {
+    console.error("[public-catalog] bookings", bookings.error.message);
+    throw new HttpError(503, "Availability is unavailable right now.");
+  }
+  const now = Date.now();
+  for (const b of bookings.data ?? []) if (stillHolds(b, now)) busy.add(String(b.vehicle_id));
+  // rental_blocks is missing before the operations migration: then there are none.
+  for (const b of blocks.data ?? []) busy.add(String(b.vehicle_id));
+  return busy;
+}
+
 function quoteFor(v: Vehicle, days: number) {
   if (!v.daily_price_cents && !v.weekly_price_cents && !v.monthly_price_cents) return null;
   const p = calcRentalPrice(v, days);
@@ -471,7 +516,7 @@ function quoteFor(v: Vehicle, days: number) {
   };
 }
 
-function vehicleMatches(r: CarRow, ref: string): boolean {
+function vehicleMatches(r: { id: string; number: number | null }, ref: string): boolean {
   if (UUID_RE.test(ref)) return r.id === ref;
   const no = WORDS_RE.exec(ref)?.[1];
   return !!no && String(r.number) === no;
@@ -488,8 +533,14 @@ publicCatalog.get("/public/v1/vehicles", async (c) => {
   const minSeats = rawSeats === undefined ? null : Number(rawSeats);
   if (minSeats !== null && (!Number.isInteger(minSeats) || minSeats < 1)) throw badRequest("seats must be a whole number, 1 or more.");
   const days = daysOf(c);
+  const range = rangeOf(c);
+  // With dates, cars taken on any of those days are left out; ?include_unavailable=true keeps them, marked available:false.
+  const keepTaken = c.req.query("include_unavailable") === "true";
   const catalog = await loadCatalog();
-  let rows = shapeVehicles(await loadVehicles(catalog), catalog, siteUrl(), days);
+  const loaded = await loadVehicles(catalog);
+  const busy = range ? await busyVehicles(loaded.vehicles.map((v) => v.id), range) : null;
+  let rows = shapeVehicles(loaded, catalog, siteUrl(), days, busy);
+  if (busy && !keepTaken) rows = rows.filter((r) => r.available !== false);
   if (ids.length) {
     const picked: CarRow[] = [];
     for (const ref of ids) {
@@ -511,8 +562,13 @@ publicCatalog.get("/public/v1/vehicles/:ref", async (c) => {
   const ref = c.req.param("ref").trim().toLowerCase();
   const fields = fieldsOf(c, VEHICLE_FIELDS);
   const days = daysOf(c);
+  const range = rangeOf(c);
   const catalog = await loadCatalog();
-  const hit = shapeVehicles(await loadVehicles(catalog), catalog, siteUrl(), days).find((r) => vehicleMatches(r, ref));
+  const loaded = await loadVehicles(catalog);
+  const target = loaded.vehicles.filter((v) => vehicleMatches({ id: v.id, number: v.public_no }, ref));
+  const busy = range ? await busyVehicles(target.map((v) => v.id), range) : null;
+  // One car asked for by name: answered with available:false rather than hidden.
+  const hit = shapeVehicles({ ...loaded, vehicles: target }, catalog, siteUrl(), days, busy)[0];
   if (!hit) throw notFound("Vehicle not found.");
   c.header("Cache-Control", CACHE);
   return c.json({ data: pick(hit, fields) });
