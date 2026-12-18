@@ -39,7 +39,12 @@ Business fields: `id, name, slug, description, category, location, logoUrl, bann
 
 Vehicle fields: `id, number, name, brand, model, year, seats, transmission, fuel, airConditioning, luggage, description, price, images, category, business, url`.
 A car's `price` is `{ day, week, month }`, each `{ amount, cents, currency }` or `null` when not offered.
-`seats=5` keeps cars with at least 5 seats. Businesses also have `vehicleCount` and `vehicles` (in a list only when named in `fields`).
+`seats=5` keeps cars with at least 5 seats.
+
+**Price for a number of days.** Add `days=10`, or `from=2026-12-20&to=2026-12-29` (both days count, like the site), to `/vehicles` or `/vehicles/{ref}`. Each car then has
+`quote: { days, total, perDay, withoutDiscount, discount, discountPct }`, calculated by exactly the rule checkout charges:
+weeks at the weekly price (never more than 7 days), leftover days at the daily price (never more than a week), and each 30 days capped at the monthly price.
+Without days, `quote` is `null`. `days` is 1–365. Businesses also have `vehicleCount` and `vehicles` (in a list only when named in `fields`).
 
 Examples:
 
@@ -48,6 +53,7 @@ Examples:
 /public/v1/products?category=diving&tag=beginner&fields=name,price,images
 /public/v1/businesses?ids=scuba-shop,elias-cuisine&fields=name,logoUrl,products
 /public/v1/vehicles?seats=5&fields=name,price,images,url
+/public/v1/vehicles?days=10&fields=name,quote,url
 ```
 
 Lists answer `{ data: [...], meta: { total, limit, offset } }`; single items `{ data }`;
