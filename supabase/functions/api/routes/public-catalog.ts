@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { db, fetchAll } from "../lib/db.ts";
 import { badRequest, HttpError, notFound } from "../lib/http.ts";
+import { calcRentalPrice, rentalDaysBetween } from "./rentals.ts";
 
 /**
  * The public catalog API: what EverySub sells, for other sites, apps and
@@ -241,8 +242,8 @@ publicCatalog.get("/public/v1", (c) => {
       businesses: "/public/v1/businesses?ids=&category=&q=&fields=&limit=50&offset=0",
       business: "/public/v1/businesses/{id or slug}?fields=",
       categories: "/public/v1/categories",
-      vehicles: "/public/v1/vehicles?ids=&business=&category=&seats=&q=&fields=&limit=50&offset=0",
-      vehicle: "/public/v1/vehicles/{id or address, e.g. jeep-wrangler-4x4-1007}?fields=",
+      vehicles: "/public/v1/vehicles?ids=&business=&category=&seats=&q=&days=&from=&to=&fields=&limit=50&offset=0",
+      vehicle: "/public/v1/vehicles/{id or address, e.g. jeep-wrangler-4x4-1007}?days=&from=&to=&fields=",
     },
     selecting: {
       ids: "comma list: only these items, in this order",
@@ -360,13 +361,13 @@ publicCatalog.get("/public/v1/categories", async (c) => {
 });
 
 // ── Rental cars ─────────────────────────────────────────────────────────────
-//   GET /public/v1/vehicles        ?ids=&business=&category=&q=&seats=&fields=&limit=&offset=
+//   GET /public/v1/vehicles        ?ids=&business=&category=&q=&seats=&days=&from=&to=&fields=&limit=&offset=
 //   GET /public/v1/vehicles/:ref   ref = uuid, address in words (jeep-wrangler-4x4-1007) or number
 // Same rule as the site: status "public", from a business that is active (or
 // from no business at all — platform-owned cars). Prices are per day/week/month.
 
 const VEHICLE_COLS = "id,provider_id,name,brand,model,year,seats,transmission,fuel_type,air_conditioning,luggage_capacity,description,daily_price_cents,weekly_price_cents,monthly_price_cents,image_url,gallery_urls,category_key,sort_order,slug,public_no";
-const VEHICLE_FIELDS = ["id", "number", "name", "brand", "model", "year", "seats", "transmission", "fuel", "airConditioning", "luggage", "description", "price", "images", "category", "business", "url"] as const;
+const VEHICLE_FIELDS = ["id", "number", "name", "brand", "model", "year", "seats", "transmission", "fuel", "airConditioning", "luggage", "description", "price", "quote", "images", "category", "business", "url"] as const;
 
 interface Vehicle {
   id: string; provider_id: string | null; name: string; brand: string | null; model: string | null; year: number | null;
@@ -391,7 +392,7 @@ async function loadVehicles(catalog: Catalog): Promise<{ vehicles: Vehicle[]; ty
   };
 }
 
-function shapeVehicles(loaded: { vehicles: Vehicle[]; types: Map<string, string> }, catalog: Catalog, site: string) {
+function shapeVehicles(loaded: { vehicles: Vehicle[]; types: Map<string, string> }, catalog: Catalog, site: string, days: number | null = null) {
   const { vehicles, types } = loaded;
   const providers = new Map(catalog.providers.map((p) => [p.id, p]));
   return vehicles.map((v) => {
@@ -413,9 +414,13 @@ function shapeVehicles(loaded: { vehicles: Vehicle[]; types: Map<string, string>
       description: v.description,
       price: {
         day: money(v.daily_price_cents, "USD"),
-        week: money(v.weekly_price_cents, "USD"),
+        // What the site and checkout charge: a week never costs more than seven days.
+        week: money(v.weekly_price_cents && v.daily_price_cents ? Math.min(v.weekly_price_cents, v.daily_price_cents * 7) : v.weekly_price_cents, "USD"),
         month: money(v.monthly_price_cents, "USD"),
       },
+      // The price for the days asked (?days= or ?from=&to=), by the same rule
+      // checkout charges (routes/rentals.ts calcRentalPrice). null when no days were given.
+      quote: days ? quoteFor(v, days) : null,
       images,
       category: v.category_key ? { key: v.category_key, label: types.get(v.category_key) ?? v.category_key } : null,
       business: provider ? { id: provider.id, name: provider.name, slug: provider.slug, url: `${site}/businesses/${provider.slug || provider.id}` } : null,
@@ -427,6 +432,44 @@ function shapeVehicles(loaded: { vehicles: Vehicle[]; types: Map<string, string>
 }
 
 type CarRow = ReturnType<typeof shapeVehicles>[number];
+
+const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
+const MAX_DAYS = 365;
+
+/** ?days=N, or ?from=YYYY-MM-DD&to=YYYY-MM-DD (both days counted, like the site), or null. */
+function daysOf(c: { req: { query: (k: string) => string | undefined } }): number | null {
+  const raw = c.req.query("days");
+  const from = c.req.query("from")?.trim();
+  const to = c.req.query("to")?.trim();
+  if (raw !== undefined && (from || to)) throw badRequest("Send either days, or from and to — not both.");
+  if (raw !== undefined) {
+    const n = Number(raw);
+    if (!Number.isInteger(n) || n < 1 || n > MAX_DAYS) throw badRequest(`days must be a whole number from 1 to ${MAX_DAYS}.`);
+    return n;
+  }
+  if (!from && !to) return null;
+  if (!from || !to || !ISO_DATE.test(from) || !ISO_DATE.test(to) || Number.isNaN(Date.parse(from)) || Number.isNaN(Date.parse(to))) {
+    throw badRequest("from and to must both be dates as YYYY-MM-DD.");
+  }
+  if (to < from) throw badRequest("to must be on or after from.");
+  const n = rentalDaysBetween(from, to);
+  if (n > MAX_DAYS) throw badRequest(`At most ${MAX_DAYS} days.`);
+  return n;
+}
+
+function quoteFor(v: Vehicle, days: number) {
+  if (!v.daily_price_cents && !v.weekly_price_cents && !v.monthly_price_cents) return null;
+  const p = calcRentalPrice(v, days);
+  return {
+    days,
+    total: money(p.totalCents, "USD"),
+    perDay: money(p.effectiveDailyRate, "USD"),
+    // By days and weeks, before the monthly cap; discount is what the cap saves.
+    withoutDiscount: money(p.subtotalCents, "USD"),
+    discount: money(p.discountCents, "USD"),
+    discountPct: p.discountPct,
+  };
+}
 
 function vehicleMatches(r: CarRow, ref: string): boolean {
   if (UUID_RE.test(ref)) return r.id === ref;
@@ -444,8 +487,9 @@ publicCatalog.get("/public/v1/vehicles", async (c) => {
   const rawSeats = c.req.query("seats");
   const minSeats = rawSeats === undefined ? null : Number(rawSeats);
   if (minSeats !== null && (!Number.isInteger(minSeats) || minSeats < 1)) throw badRequest("seats must be a whole number, 1 or more.");
+  const days = daysOf(c);
   const catalog = await loadCatalog();
-  let rows = shapeVehicles(await loadVehicles(catalog), catalog, siteUrl());
+  let rows = shapeVehicles(await loadVehicles(catalog), catalog, siteUrl(), days);
   if (ids.length) {
     const picked: CarRow[] = [];
     for (const ref of ids) {
@@ -466,8 +510,9 @@ publicCatalog.get("/public/v1/vehicles", async (c) => {
 publicCatalog.get("/public/v1/vehicles/:ref", async (c) => {
   const ref = c.req.param("ref").trim().toLowerCase();
   const fields = fieldsOf(c, VEHICLE_FIELDS);
+  const days = daysOf(c);
   const catalog = await loadCatalog();
-  const hit = shapeVehicles(await loadVehicles(catalog), catalog, siteUrl()).find((r) => vehicleMatches(r, ref));
+  const hit = shapeVehicles(await loadVehicles(catalog), catalog, siteUrl(), days).find((r) => vehicleMatches(r, ref));
   if (!hit) throw notFound("Vehicle not found.");
   c.header("Cache-Control", CACHE);
   return c.json({ data: pick(hit, fields) });
