@@ -113,6 +113,13 @@ async function offerFor(providerId: string | null, vehicleId: string, userId: st
   return { id: q.discount_id, cents: Math.round(Number(q.discount_cents)), title: q.title ?? null };
 }
 
+async function partnerIdByCode(code: unknown): Promise<string | null> {
+  const ref = typeof code === "string" ? code.trim().toLowerCase() : "";
+  if (!/^[a-z0-9]+(-[a-z0-9]+)*$/.test(ref) || ref.length > 40) return null;
+  const { data, error } = await db().from("api_partners").select("id").eq("ref_code", ref).eq("status", "active").maybeSingle();
+  return error ? null : (data?.id as string | undefined) ?? null;
+}
+
 rentals.post("/rentals/bookings", async (c) => {
   const user = await requireAccount(c);
   if (!UUID.test(user.id)) throw new HttpError(409, "Your account isn't fully set up yet — sign out and in again.");
@@ -125,6 +132,7 @@ rentals.post("/rentals/bookings", async (c) => {
     deliveryZoneId: pick("deliveryZoneId", "delivery_zone_id"), paymentMethod: pick("paymentMethod", "payment_method"),
     customerName: pick("customerName", "customer_name"), customerWhatsapp: pick("customerWhatsapp", "customer_whatsapp"),
     deliveryAddress: pick("deliveryAddress", "delivery_address"), deliveryNotes: pick("deliveryNotes", "delivery_notes"),
+    partner: raw.partner, partnerRef: pick("partnerRef", "partner_ref"),
   } as Record<string, any>;
   const startDate = String(b.startDate ?? ""), endDate = String(b.endDate ?? "");
   if (!ISO.test(startDate) || !ISO.test(endDate) || endDate < startDate || startDate < todayHN()) throw badRequest("invalid_dates");
@@ -184,6 +192,9 @@ rentals.post("/rentals/bookings", async (c) => {
   const offer = await offerFor(v.provider_id, v.id, user.id, pricing.totalCents);
   const payable = baseTotal - offer.cents;
   const surcharge = surchargeFor(payable, await surchargePct(method));
+  // A partner's checkout link (routes/partner-api.ts). An unknown or revoked
+  // code is simply not credited; the DB trigger (stamp_api_partner) re-checks.
+  const partnerId = await partnerIdByCode(b.partner);
 
   const insertRow = () => db().from("rental_bookings").insert({
     user_id: user.id, vehicle_id: v.id, start_date: startDate, end_date: endDate, rental_days: days,
@@ -198,6 +209,7 @@ rentals.post("/rentals/bookings", async (c) => {
     delivery_address: String(b.deliveryAddress ?? "").trim().slice(0, 300) || zone?.name || null,
     delivery_notes: String(b.deliveryNotes ?? "").trim().slice(0, 500) || null,
     status: "pending", payment_status: "pending", payment_method: method,
+    ...(partnerId ? { partner_id: partnerId, partner_ref: String(b.partnerRef ?? "").trim().slice(0, 100) || null } : {}),
   }).select("id").single();
   let { data: row, error } = await insertRow();
   // The overlap constraint ignores only cancelled rows; an abandoned checkout
