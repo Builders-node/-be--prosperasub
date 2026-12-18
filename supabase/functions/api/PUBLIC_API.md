@@ -1,7 +1,11 @@
 # EverySub public catalog API (v1)
 
 Read-only list of what EverySub sells, for other sites, apps and partners.
-No key, any origin (CORS `*`, no cookies), answers cached for 5 minutes.
+Any origin (CORS `*`, no cookies), answers cached for 5 minutes. A key is
+optional here: without one, 60 requests a minute per IP; with one
+(`X-Api-Key`), the partner's own limit. Selling goes through the partner API
+(below). Full reference: `GET /public/v1/openapi.json`, drawn as docs on the
+site at `/developers`.
 
 Base URL
 
@@ -18,6 +22,8 @@ Base URL
 | `GET /categories` | categories that have at least one product |
 | `GET /vehicles?ids=&business=&category=&seats=&q=&fields=&limit=50&offset=0` | rental cars |
 | `GET /vehicles/{id or address}` | one car; address e.g. `jeep-wrangler-4x4-1007`, or just the number |
+| `GET /vehicles/{id or address}/availability?from=&to=` | the car's taken days as ranges (default: today + 89 days, at most 366) |
+| `GET /openapi.json` | the OpenAPI 3.1 description of everything here |
 
 `q` searches name, description, business name and tags; `limit` is 1–100.
 
@@ -94,3 +100,44 @@ const { data } = await r.json();
 ```
 
 Code: `routes/public-catalog.ts`.
+
+## Keys and limits
+
+Send `X-Api-Key: es_live_…` (or `Authorization: Bearer es_live_…`). Keys are
+made by an admin at `/admin/api-partners` and shown once; the database keeps
+only their SHA-256 (`api_partners`, migration `20261218120000_partner_api.sql`).
+Every answer carries `X-RateLimit-Limit`, `X-RateLimit-Remaining` and
+`X-RateLimit-Reset`; over the limit: `429` with `Retry-After`. No key: 60 a
+minute per IP (`PUBLIC_API_ANON_PER_MIN`). A revoked or replaced key stops
+working within a minute (lookups are cached per isolate for 60 s).
+
+## Partner API (`/partner/v1`, key required) — routes/partner-api.ts
+
+| Request | What it does |
+|---|---|
+| `GET /me` | the partner's account: ref code, commission, limit, webhook |
+| `POST /checkout-links` | `{ product }` or `{ vehicle, from, to }`, plus `reference` (the partner's own order id). Returns a link to everysub.net that carries `?partner=<ref code>&partner_ref=<reference>`. A car is priced and checked for the dates (409 if taken). |
+| `GET /sales?from=&to=&type=&status=&reference=` | orders the partner's links brought, newest first. Never customer details. |
+| `GET /sales/{id}` | one of them |
+| `GET /report?from=&to=` | counts, paid amount and commission (paid orders only) |
+| `GET /webhook` · `PUT /webhook {url}` · `DELETE /webhook` · `POST /webhook/test` | the webhook; the signing secret is returned once |
+| `GET /events` | the last webhook events and how their delivery went |
+
+How a sale is credited: the site keeps `partner` and `partner_ref` from the link
+for 30 days (frontend `lib/attribution.ts`). A subscription carries them in
+`metadata.attribution`; a car booking sends them to `POST /rentals/bookings`.
+The trigger `stamp_api_partner` sets `partner_id`, `partner_ref` and
+`partner_commission_pct` (the rate at that moment) — a browser can never set
+them itself.
+
+Webhooks: the triggers `queue_api_partner_event` put `subscription.*` /
+`booking.*` `created`, `paid` and `cancelled` into `api_partner_events`; pg_cron
+calls `POST /cron/partner-webhooks` every minute while any is due (key
+`partner_webhooks_key` in Vault). Each POST is signed:
+`X-EverySub-Signature: t=<unix>,v1=<hex HMAC-SHA256(secret, "<t>.<body>")>`.
+Retries after 1, 5, 15, 60, 180, 720, 1440 minutes, then given up.
+
+## Admin (`/admin/api-partners`, site login with an admin role)
+
+`GET` list with sales totals · `POST {name, commissionPct, rateLimitPerMinute, contactEmail, refCode, notes}` (returns `apiKey` once) ·
+`PATCH /{id}` (same fields, `status: active|revoked`) · `POST /{id}/rotate-key` (new `apiKey`, old one stops).

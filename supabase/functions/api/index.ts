@@ -32,6 +32,7 @@ import { lifecycle } from "./routes/lifecycle.ts";
 import { push } from "./routes/push.ts";
 import { publicCatalog } from "./routes/public-catalog.ts";
 import { showcases } from "./routes/showcases.ts";
+import { partnerApi } from "./routes/partner-api.ts";
 
 /**
  * The Supabase home of what used to be the NestJS API (api.prosperasub.com).
@@ -50,10 +51,22 @@ const siteCors = cors({
   allowHeaders: ["Content-Type", "Authorization", "Idempotency-Key"],
   allowMethods: ["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"],
 });
-// The public catalog (routes/public-catalog.ts) is read by any site: every
-// origin, GET only, never cookies.
-const openCors = cors({ origin: "*", allowMethods: ["GET", "OPTIONS"], maxAge: 86400 });
-app.use("*", (c, next) => (c.req.path.startsWith("/api/public/") ? openCors(c, next) : siteCors(c, next)));
+// The public catalog (routes/public-catalog.ts) and the partner API
+// (routes/partner-api.ts) are called by any site or server: every origin,
+// never cookies — an API key in X-Api-Key, not a login.
+const RATE_HEADERS = ["X-RateLimit-Limit", "X-RateLimit-Remaining", "X-RateLimit-Reset", "Retry-After"];
+const openCors = cors({
+  origin: "*", allowMethods: ["GET", "OPTIONS"], allowHeaders: ["X-Api-Key", "Authorization", "Content-Type"],
+  exposeHeaders: RATE_HEADERS, maxAge: 86400,
+});
+const partnerCors = cors({
+  origin: "*", allowMethods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"], allowHeaders: ["X-Api-Key", "Authorization", "Content-Type"],
+  exposeHeaders: RATE_HEADERS, maxAge: 86400,
+});
+app.use("*", (c, next) =>
+  c.req.path.startsWith("/api/public/") ? openCors(c, next)
+  : c.req.path.startsWith("/api/partner/") ? partnerCors(c, next)
+  : siteCors(c, next));
 
 app.onError((err, c) => {
   if (err instanceof HttpError) {
@@ -101,6 +114,7 @@ app.route("/", redeem);
 app.route("/", howItWorks);
 app.route("/", publicCatalog);
 app.route("/", showcases);
+app.route("/", partnerApi);
 
 // Supabase prefixes every path with the function's name. The same code runs as
 // `api` (production) and `api-dev` (the dev branch), so the first segment is
