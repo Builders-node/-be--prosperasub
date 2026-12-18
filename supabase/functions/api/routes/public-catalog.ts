@@ -201,7 +201,7 @@ function list(c: { req: { queries: (k: string) => string[] | undefined } }, key:
 }
 
 const PRODUCT_FIELDS = ["id", "number", "name", "description", "price", "fromPrice", "period", "features", "tags", "images", "category", "business", "variants", "url"] as const;
-const BUSINESS_FIELDS = ["id", "name", "slug", "description", "category", "location", "logoUrl", "bannerUrl", "images", "url", "productCount", "products"] as const;
+const BUSINESS_FIELDS = ["id", "name", "slug", "description", "category", "location", "logoUrl", "bannerUrl", "images", "url", "productCount", "products", "vehicleCount", "vehicles"] as const;
 
 /** The fields asked for (id always included), or null for all. Unknown names are a 400 that lists the valid ones. */
 function fieldsOf(c: Parameters<typeof list>[0], allowed: readonly string[]): string[] | null {
@@ -241,13 +241,15 @@ publicCatalog.get("/public/v1", (c) => {
       businesses: "/public/v1/businesses?ids=&category=&q=&fields=&limit=50&offset=0",
       business: "/public/v1/businesses/{id or slug}?fields=",
       categories: "/public/v1/categories",
+      vehicles: "/public/v1/vehicles?ids=&business=&category=&seats=&q=&fields=&limit=50&offset=0",
+      vehicle: "/public/v1/vehicles/{id or address, e.g. jeep-wrangler-4x4-1007}?fields=",
     },
     selecting: {
       ids: "comma list: only these items, in this order",
       category: "comma list of category keys",
       business: "comma list of business ids or slugs",
       tag: "comma list: products with any of these tags",
-      fields: { products: PRODUCT_FIELDS, businesses: BUSINESS_FIELDS },
+      fields: { products: PRODUCT_FIELDS, businesses: BUSINESS_FIELDS, vehicles: VEHICLE_FIELDS },
     },
     notes: "Read-only, no key needed. Prices are in the plan's currency; amount is in units, cents in cents. Responses are cached for 5 minutes.",
   });
@@ -307,14 +309,20 @@ publicCatalog.get("/public/v1/businesses", async (c) => {
     providers = ids.map((ref) => catalog.providers.find((p) => p.id === ref || p.slug?.toLowerCase() === ref))
       .filter((p, i, all): p is Provider => !!p && all.indexOf(p) === i);
   }
+  const cars = shapeVehicles(await loadVehicles(catalog), catalog, site);
+  const carCount = new Map<string, number>();
+  for (const v of cars) if (v.business) carCount.set(v.business.id, (carCount.get(v.business.id) ?? 0) + 1);
   let rows: Record<string, unknown>[] = providers
-    .map((p) => ({ ...shapeBusiness(p, catalog, site), productCount: counts.get(p.id) ?? 0 }))
+    .map((p) => ({ ...shapeBusiness(p, catalog, site), productCount: counts.get(p.id) ?? 0, vehicleCount: carCount.get(p.id) ?? 0 }))
     .filter((r) => !categories.length || (!!r.category && categories.includes(r.category.key.toLowerCase())))
     .filter((r) => !q || `${r.name} ${r.description ?? ""} ${r.location ?? ""}`.toLowerCase().includes(q));
   // Products inside a list only when asked for by name — they make the answer much bigger.
   if (fields?.includes("products")) {
     const all = shapeProducts(catalog, site);
     rows = rows.map((r) => ({ ...r, products: all.filter((x) => x.business.id === r.id).map(strip) }));
+  }
+  if (fields?.includes("vehicles")) {
+    rows = rows.map((r) => ({ ...r, vehicles: cars.filter((v) => v.business?.id === r.id).map(strip) }));
   }
   c.header("Cache-Control", CACHE);
   const out = page(rows, limit, offset);
@@ -330,7 +338,8 @@ publicCatalog.get("/public/v1/businesses/:ref", async (c) => {
   if (!provider) throw notFound("Business not found.");
   const products = shapeProducts(catalog, site).filter((r) => r.business.id === provider.id).map(strip);
   c.header("Cache-Control", CACHE);
-  return c.json({ data: pick({ ...shapeBusiness(provider, catalog, site), productCount: products.length, products }, fields) });
+  const vehicles = shapeVehicles(await loadVehicles(catalog), catalog, site).filter((v) => v.business?.id === provider.id).map(strip);
+  return c.json({ data: pick({ ...shapeBusiness(provider, catalog, site), productCount: products.length, products, vehicleCount: vehicles.length, vehicles }, fields) });
 });
 
 publicCatalog.get("/public/v1/categories", async (c) => {
@@ -348,4 +357,118 @@ publicCatalog.get("/public/v1/categories", async (c) => {
       .filter((cat) => (counts.get(cat.key) ?? 0) > 0)
       .map((cat) => ({ key: cat.key, label: cat.label, icon: cat.icon, imageUrl: cat.image_url, productCount: counts.get(cat.key) ?? 0 })),
   });
+});
+
+// ── Rental cars ─────────────────────────────────────────────────────────────
+//   GET /public/v1/vehicles        ?ids=&business=&category=&q=&seats=&fields=&limit=&offset=
+//   GET /public/v1/vehicles/:ref   ref = uuid, address in words (jeep-wrangler-4x4-1007) or number
+// Same rule as the site: status "public", from a business that is active (or
+// from no business at all — platform-owned cars). Prices are per day/week/month.
+
+const VEHICLE_COLS = "id,provider_id,name,brand,model,year,seats,transmission,fuel_type,air_conditioning,luggage_capacity,description,daily_price_cents,weekly_price_cents,monthly_price_cents,image_url,gallery_urls,category_key,sort_order,slug,public_no";
+const VEHICLE_FIELDS = ["id", "number", "name", "brand", "model", "year", "seats", "transmission", "fuel", "airConditioning", "luggage", "description", "price", "images", "category", "business", "url"] as const;
+
+interface Vehicle {
+  id: string; provider_id: string | null; name: string; brand: string | null; model: string | null; year: number | null;
+  seats: number | null; transmission: string | null; fuel_type: string | null; air_conditioning: boolean | null;
+  luggage_capacity: number | null; description: string | null; daily_price_cents: number | null; weekly_price_cents: number | null;
+  monthly_price_cents: number | null; image_url: string | null; gallery_urls: unknown; category_key: string | null;
+  sort_order: number | null; slug: string | null; public_no: number | null;
+}
+
+/** The cars on show, and the transport unit's own types (Cars, Motorbikes, Boats — `rental_categories`). */
+async function loadVehicles(catalog: Catalog): Promise<{ vehicles: Vehicle[]; types: Map<string, string> }> {
+  const [rows, types] = await Promise.all([
+    must<Vehicle[]>(db().from("rental_vehicles").select(VEHICLE_COLS).eq("status", "public")
+      .order("sort_order", { ascending: true }).order("name", { ascending: true })),
+    // The labels are a nicety: without the table, the key stands in.
+    db().from("rental_categories").select("key,label").then(({ data }) => (data ?? []) as { key: string; label: string }[]),
+  ]);
+  const live = new Set(catalog.providers.map((p) => p.id));
+  return {
+    vehicles: rows.filter((v) => !v.provider_id || live.has(v.provider_id)),
+    types: new Map(types.map((t) => [t.key, t.label])),
+  };
+}
+
+function shapeVehicles(loaded: { vehicles: Vehicle[]; types: Map<string, string> }, catalog: Catalog, site: string) {
+  const { vehicles, types } = loaded;
+  const providers = new Map(catalog.providers.map((p) => [p.id, p]));
+  return vehicles.map((v) => {
+    const provider = v.provider_id ? providers.get(v.provider_id) : undefined;
+    const images = [...new Set([v.image_url, ...strings(v.gallery_urls)].filter((x): x is string => !!x))];
+    const address = v.public_no === null || v.public_no === undefined ? v.id : (v.slug ? `${v.slug}-${v.public_no}` : String(v.public_no));
+    return {
+      id: v.id,
+      number: v.public_no,
+      name: v.name,
+      brand: v.brand,
+      model: v.model,
+      year: v.year,
+      seats: v.seats,
+      transmission: v.transmission,
+      fuel: v.fuel_type,
+      airConditioning: v.air_conditioning,
+      luggage: v.luggage_capacity,
+      description: v.description,
+      price: {
+        day: money(v.daily_price_cents, "USD"),
+        week: money(v.weekly_price_cents, "USD"),
+        month: money(v.monthly_price_cents, "USD"),
+      },
+      images,
+      category: v.category_key ? { key: v.category_key, label: types.get(v.category_key) ?? v.category_key } : null,
+      business: provider ? { id: provider.id, name: provider.name, slug: provider.slug, url: `${site}/businesses/${provider.slug || provider.id}` } : null,
+      url: `${site}/cars/${address}`,
+      _search: `${v.name} ${v.brand ?? ""} ${v.model ?? ""} ${v.description ?? ""} ${provider?.name ?? ""}`.toLowerCase(),
+      _providerSlug: provider?.slug ?? null,
+    };
+  });
+}
+
+type CarRow = ReturnType<typeof shapeVehicles>[number];
+
+function vehicleMatches(r: CarRow, ref: string): boolean {
+  if (UUID_RE.test(ref)) return r.id === ref;
+  const no = WORDS_RE.exec(ref)?.[1];
+  return !!no && String(r.number) === no;
+}
+
+publicCatalog.get("/public/v1/vehicles", async (c) => {
+  const { limit, offset } = paging(c);
+  const ids = list(c, "ids");
+  const businesses = list(c, "business");
+  const categories = list(c, "category");
+  const fields = fieldsOf(c, VEHICLE_FIELDS);
+  const q = needle(c.req.query("q"));
+  const rawSeats = c.req.query("seats");
+  const minSeats = rawSeats === undefined ? null : Number(rawSeats);
+  if (minSeats !== null && (!Number.isInteger(minSeats) || minSeats < 1)) throw badRequest("seats must be a whole number, 1 or more.");
+  const catalog = await loadCatalog();
+  let rows = shapeVehicles(await loadVehicles(catalog), catalog, siteUrl());
+  if (ids.length) {
+    const picked: CarRow[] = [];
+    for (const ref of ids) {
+      const hit = rows.find((r) => vehicleMatches(r, ref));
+      if (hit && !picked.includes(hit)) picked.push(hit);
+    }
+    rows = picked;
+  }
+  if (businesses.length) rows = rows.filter((r) => !!r.business && (businesses.includes(r.business.id) || (!!r._providerSlug && businesses.includes(r._providerSlug))));
+  if (categories.length) rows = rows.filter((r) => !!r.category && categories.includes(r.category.key.toLowerCase()));
+  if (minSeats !== null) rows = rows.filter((r) => (r.seats ?? 0) >= minSeats);
+  if (q) rows = rows.filter((r) => r._search.includes(q));
+  c.header("Cache-Control", CACHE);
+  const out = page(rows, limit, offset);
+  return c.json({ ...out, data: out.data.map((r) => pick(r, fields)) });
+});
+
+publicCatalog.get("/public/v1/vehicles/:ref", async (c) => {
+  const ref = c.req.param("ref").trim().toLowerCase();
+  const fields = fieldsOf(c, VEHICLE_FIELDS);
+  const catalog = await loadCatalog();
+  const hit = shapeVehicles(await loadVehicles(catalog), catalog, siteUrl()).find((r) => vehicleMatches(r, ref));
+  if (!hit) throw notFound("Vehicle not found.");
+  c.header("Cache-Control", CACHE);
+  return c.json({ data: pick(hit, fields) });
 });

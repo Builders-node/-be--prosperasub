@@ -16,6 +16,8 @@ Base URL
 | `GET /businesses?ids=&category=&q=&fields=&limit=50&offset=0` | businesses, with `productCount` |
 | `GET /businesses/{id or slug}` | one business with its products |
 | `GET /categories` | categories that have at least one product |
+| `GET /vehicles?ids=&business=&category=&seats=&q=&fields=&limit=50&offset=0` | rental cars |
+| `GET /vehicles/{id or address}` | one car; address e.g. `jeep-wrangler-4x4-1007`, or just the number |
 
 `q` searches name, description, business name and tags; `limit` is 1–100.
 
@@ -35,12 +37,17 @@ Product fields: `id, number, name, description, price, fromPrice, period, featur
 Business fields: `id, name, slug, description, category, location, logoUrl, bannerUrl, images, url, productCount, products`
 (`products` comes in a list only when named in `fields`).
 
+Vehicle fields: `id, number, name, brand, model, year, seats, transmission, fuel, airConditioning, luggage, description, price, images, category, business, url`.
+A car's `price` is `{ day, week, month }`, each `{ amount, cents, currency }` or `null` when not offered.
+`seats=5` keeps cars with at least 5 seats. Businesses also have `vehicleCount` and `vehicles` (in a list only when named in `fields`).
+
 Examples:
 
 ```
 /public/v1/products?ids=meal-plan-1060,beach-club-membership-1048&fields=name,fromPrice,url
 /public/v1/products?category=diving&tag=beginner&fields=name,price,images
 /public/v1/businesses?ids=scuba-shop,elias-cuisine&fields=name,logoUrl,products
+/public/v1/vehicles?seats=5&fields=name,price,images,url
 ```
 
 Lists answer `{ data: [...], meta: { total, limit, offset } }`; single items `{ data }`;
